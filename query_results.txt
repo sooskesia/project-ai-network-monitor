@@ -1,0 +1,325 @@
+WITH parameters AS (
+    SELECT 3 AS target_session_id
+),
+top_domains AS (
+    SELECT t.domain_id, SUM(t.bytes_sent) AS domain_total_bytes
+    FROM TrafficRecord AS t
+    JOIN parameters AS p ON p.target_session_id = t.session_id
+    WHERE t.domain_id IS NOT NULL
+    GROUP BY t.domain_id
+    ORDER BY domain_total_bytes DESC, t.domain_id
+    LIMIT 10
+)
+SELECT d.domain_name, td.domain_total_bytes, a.process_name,
+       s.country AS destination_country,
+       SUM(t.bytes_sent) AS application_country_bytes
+FROM top_domains AS td
+JOIN Domain AS d ON d.domain_id = td.domain_id
+JOIN TrafficRecord AS t ON t.domain_id = td.domain_id
+JOIN parameters AS p ON p.target_session_id = t.session_id
+JOIN Application AS a ON a.app_id = t.app_id
+LEFT JOIN RemoteServer AS s ON s.server_id = t.server_id
+GROUP BY td.domain_id, d.domain_name, td.domain_total_bytes,
+         a.app_id, a.process_name, s.country
+ORDER BY td.domain_total_bytes DESC, td.domain_id,
+         application_country_bytes DESC, a.app_id, s.country
++--------------------------------+--------------------+--------------+---------------------+---------------------------+
+| domain_name                    | domain_total_bytes | process_name | destination_country | application_country_bytes |
++--------------------------------+--------------------+--------------+---------------------+---------------------------+
+| github.com                     |           52450815 | git          | US                  |                  52450815 |
+| www.youtube.com                |            5860261 | firefox      | US                  |                   5860261 |
+| spclient.wg.spotify.com        |             385457 | spotify      | BE                  |                    385457 |
+| slack.com                      |             215707 | slack        | US                  |                    215707 |
+| daisy.ubuntu.com               |             186400 | whoopsie     | GB                  |                    186400 |
+| api.spotify.com                |             117019 | spotify      | US                  |                    117019 |
+| discord.com                    |              88210 | discord      | US                  |                     88210 |
+| www.google-analytics.com       |              48210 | firefox      | US                  |                     48210 |
+| incoming.telemetry.mozilla.org |              41002 | firefox      | US                  |                     41002 |
+| googleads.g.doubleclick.net    |              31544 | firefox      | US                  |                     31544 |
++--------------------------------+--------------------+--------------+---------------------+---------------------------+
+WITH tracker_traffic AS (
+    SELECT t.app_id, t.domain_id, t.bytes_sent
+    FROM TrafficRecord AS t
+    WHERE EXISTS (
+        SELECT 1
+        FROM DomainBlocklist AS db
+        WHERE db.domain_id = t.domain_id
+    )
+)
+SELECT a.app_id, a.process_name, COUNT(DISTINCT t.domain_id) AS tracker_domains,
+       COALESCE(SUM(t.bytes_sent), 0) AS tracker_bytes
+FROM Application AS a
+LEFT JOIN tracker_traffic AS t ON t.app_id = a.app_id
+GROUP BY a.app_id, a.process_name
+ORDER BY tracker_domains DESC, tracker_bytes DESC, a.app_id
++--------+--------------+-----------------+---------------+
+| app_id | process_name | tracker_domains | tracker_bytes |
++--------+--------------+-----------------+---------------+
+|      2 | firefox      |              10 |        249304 |
+|      7 | whoopsie     |               1 |        186400 |
+|      4 | code         |               1 |         22534 |
+|      6 | discord      |               1 |          6120 |
+|      5 | slack        |               1 |          3904 |
+|      1 | unattributed |               0 |             0 |
+|      3 | spotify      |               0 |             0 |
+|      8 | snapd        |               0 |             0 |
+|      9 | git          |               0 |             0 |
+|     10 | ollama       |               0 |             0 |
++--------+--------------+-----------------+---------------+
+WITH parameters AS (
+    SELECT 3 AS target_session_id
+),
+alert_counts AS (
+    SELECT al.session_id, al.window_no,
+           COUNT(ta.alert_id) AS tracker_alerts,
+           COUNT(va.alert_id) AS volume_alerts,
+           COUNT(ua.alert_id) AS unusual_isp_alerts
+    FROM Alert AS al
+    JOIN parameters AS p ON p.target_session_id = al.session_id
+    LEFT JOIN TrackerAlert AS ta ON ta.alert_id = al.alert_id
+    LEFT JOIN VolumeAnomalyAlert AS va ON va.alert_id = al.alert_id
+    LEFT JOIN UnusualISPAlert AS ua ON ua.alert_id = al.alert_id
+    GROUP BY al.session_id, al.window_no
+)
+SELECT w.session_id, w.window_no, m.model_name, m.version AS model_version,
+       w.ai_summary, COALESCE(ac.tracker_alerts, 0) AS tracker_alerts,
+       COALESCE(ac.volume_alerts, 0) AS volume_alerts,
+       COALESCE(ac.unusual_isp_alerts, 0) AS unusual_isp_alerts
+FROM AnalysisWindow AS w
+JOIN parameters AS p ON p.target_session_id = w.session_id
+LEFT JOIN AIModel AS m ON m.model_id = w.model_id
+LEFT JOIN alert_counts AS ac
+       ON ac.session_id = w.session_id AND ac.window_no = w.window_no
+ORDER BY w.window_no
++------------+-----------+------------+---------------+---------------------------------------------------------------------------------------------------------------+----------------+---------------+--------------------+
+| session_id | window_no | model_name | model_version | ai_summary                                                                                                    | tracker_alerts | volume_alerts | unusual_isp_alerts |
++------------+-----------+------------+---------------+---------------------------------------------------------------------------------------------------------------+----------------+---------------+--------------------+
+|          3 |         1 | qwen3      | 4b-instruct   | Firefox contacted Google Analytics and DoubleClick (both blocklisted); Spotify and Slack traffic normal.      |              2 |             0 |                  0 |
+|          3 |         2 | qwen3      | 4b-instruct   | Facebook tracking pixel (connect.facebook.net) contacted via a server in Ireland; VS Code telemetry observed. |              1 |             0 |                  1 |
+|          3 |         3 | qwen3      | 4b-instruct   | Firefox and VS Code telemetry endpoints contacted; Microsoft telemetry server located in Ireland.             |              1 |             0 |                  1 |
+|          3 |         4 | qwen3      | 4b-instruct   | Very large upload by git to github.com (about 50 MB), likely a repository push; flagged as a volume anomaly.  |              0 |             1 |                  0 |
+|          3 |         5 | qwen3      | 4b-instruct   | Affiliate tracker tracking.prf.hn contacted via a UK server; Ubuntu crash reporter sent a report.             |              1 |             0 |                  1 |
+|          3 |         6 | qwen3      | 4b-instruct   | Ad exchange ib.adnxs.com (Netherlands), Bing tracking and Sentry error telemetry observed.                    |              0 |             0 |                  0 |
++------------+-----------+------------+---------------+---------------------------------------------------------------------------------------------------------------+----------------+---------------+--------------------+
+WITH expected_countries AS (
+    SELECT 'US' AS country
+    UNION ALL
+    SELECT 'CA'
+)
+SELECT DISTINCT s.server_id, s.ip_address, s.country, a.app_id, a.process_name
+FROM TrafficRecord AS t
+JOIN RemoteServer AS s ON s.server_id = t.server_id
+JOIN Application AS a ON a.app_id = t.app_id
+WHERE s.country IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM expected_countries AS ec
+      WHERE ec.country = s.country
+  )
+ORDER BY s.country, s.server_id, a.app_id
++-----------+----------------+---------+--------+--------------+
+| server_id | ip_address     | country | app_id | process_name |
++-----------+----------------+---------+--------+--------------+
+|        52 | 104.199.65.124 | BE      |      3 | spotify      |
+|        42 | 52.56.120.10   | GB      |      2 | firefox      |
+|        48 | 185.125.188.58 | GB      |      7 | whoopsie     |
+|        53 | 185.125.188.55 | GB      |      8 | snapd        |
+|        40 | 157.240.22.19  | IE      |      2 | firefox      |
+|        46 | 13.69.109.130  | IE      |      4 | code         |
+|        43 | 185.89.210.20  | NL      |      2 | firefox      |
++-----------+----------------+---------+--------+--------------+
+SELECT d.domain_name,
+       COUNT(DISTINCT bs.category)                         AS category_count,
+       GROUP_CONCAT(DISTINCT bs.category ORDER BY bs.category SEPARATOR ', ')
+                                                           AS categories,
+       GROUP_CONCAT(DISTINCT a.process_name ORDER BY a.process_name SEPARATOR ', ')
+                                                           AS contacted_by
+FROM Domain AS d
+JOIN DomainBlocklist AS db ON db.domain_id = d.domain_id
+JOIN BlocklistSource AS bs ON bs.source_id = db.source_id
+LEFT JOIN TrafficRecord AS t ON t.domain_id = d.domain_id
+LEFT JOIN Application  AS a ON a.app_id    = t.app_id
+GROUP BY d.domain_id, d.domain_name
+HAVING COUNT(DISTINCT bs.category) > 1
+ORDER BY category_count DESC, d.domain_name
++----------------------------------+----------------+-----------------------+--------------+
+| domain_name                      | category_count | categories            | contacted_by |
++----------------------------------+----------------+-----------------------+--------------+
+| connect.facebook.net             |              2 | tracking, advertising | firefox      |
+| googleads.g.doubleclick.net      |              2 | tracking, advertising | firefox      |
+| ib.adnxs.com                     |              2 | tracking, advertising | firefox      |
+| mobile.events.data.microsoft.com |              2 | tracking, telemetry   | code         |
+| www.google-analytics.com         |              2 | tracking, advertising | firefox      |
++----------------------------------+----------------+-----------------------+--------------+
+SELECT wt.session_id,
+       wt.window_no,
+       wt.start_time,
+       wt.total_bytes,
+       ROUND((SELECT AVG(w2.total_bytes)
+              FROM WindowTraffic AS w2
+              WHERE w2.session_id = wt.session_id)) AS session_avg_bytes
+FROM WindowTraffic AS wt
+WHERE wt.total_bytes > 2 * (SELECT AVG(w2.total_bytes)
+                            FROM WindowTraffic AS w2
+                            WHERE w2.session_id = wt.session_id)
+ORDER BY wt.session_id, wt.window_no
++------------+-----------+---------------------+-------------+-------------------+
+| session_id | window_no | start_time          | total_bytes | session_avg_bytes |
++------------+-----------+---------------------+-------------+-------------------+
+|          3 |         4 | 2026-12-07 19:03:00 |    53318134 |           9931252 |
++------------+-----------+---------------------+-------------+-------------------+
+SELECT a.app_id, a.process_name
+FROM Application AS a
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM TrafficRecord AS t
+    JOIN DomainBlocklist AS db ON db.domain_id = t.domain_id
+    WHERE t.app_id = a.app_id
+)
+ORDER BY a.process_name
++--------+--------------+
+| app_id | process_name |
++--------+--------------+
+|      9 | git          |
+|     10 | ollama       |
+|      8 | snapd        |
+|      3 | spotify      |
+|      1 | unattributed |
++--------+--------------+
+SELECT cs.session_id,
+       cs.start_time,
+       cs.end_time,
+       SEC_TO_TIME(TIMESTAMPDIFF(SECOND, cs.start_time, cs.end_time)) AS duration,
+       (SELECT COUNT(*) FROM AnalysisWindow AS w
+         WHERE w.session_id = cs.session_id)                          AS windows,
+       (SELECT COALESCE(SUM(t.bytes_sent), 0) FROM TrafficRecord AS t
+         WHERE t.session_id = cs.session_id)                          AS total_bytes,
+       (SELECT COUNT(*) FROM Alert AS al
+         WHERE al.session_id = cs.session_id)                         AS alerts
+FROM CaptureSession AS cs
+ORDER BY cs.start_time
++------------+---------------------+---------------------+----------+---------+-------------+--------+
+| session_id | start_time          | end_time            | duration | windows | total_bytes | alerts |
++------------+---------------------+---------------------+----------+---------+-------------+--------+
+|          4 | 2026-11-20 21:30:00 | 2026-11-20 21:32:04 | 00:02:04 |       2 |     1363362 |      1 |
+|          1 | 2026-12-03 15:14:35 | 2026-12-03 15:22:11 | 00:07:36 |       3 |     4008396 |      0 |
+|          2 | 2026-12-03 15:28:03 | 2026-12-03 15:29:03 | 00:01:00 |       1 |     1822639 |      0 |
+|          3 | 2026-12-07 19:00:00 | 2026-12-07 19:06:05 | 00:06:05 |       6 |    59587509 |      9 |
++------------+---------------------+---------------------+----------+---------+-------------+--------+
+DROP TEMPORARY TABLE IF EXISTS BlocklistStaging
+CREATE TEMPORARY TABLE BlocklistStaging (
+    domain_name VARCHAR(253) NOT NULL PRIMARY KEY
+)
+INSERT INTO BlocklistStaging (domain_name) VALUES
+    ('www.google-analytics.com'),      
+    ('bat.bing.com'),                  
+    ('static.ads-twitter.com'),        
+    ('analytics.tiktok.com')
+UPDATE BlocklistSource
+SET last_downloaded = NOW()
+WHERE name = 'StevenBlack Unified Hosts'
+INSERT INTO Domain (domain_name, observed_via)
+SELECT s.domain_name, NULL
+FROM BlocklistStaging AS s
+WHERE NOT EXISTS (SELECT 1 FROM Domain AS d WHERE d.domain_name = s.domain_name)
+INSERT INTO DomainBlocklist (domain_id, source_id, date_added)
+SELECT d.domain_id, bs.source_id, CURDATE()
+FROM BlocklistStaging AS s
+JOIN Domain AS d           ON d.domain_name = s.domain_name
+JOIN BlocklistSource AS bs ON bs.name = 'StevenBlack Unified Hosts'
+WHERE NOT EXISTS (SELECT 1 FROM DomainBlocklist AS db
+                  WHERE db.domain_id = d.domain_id AND db.source_id = bs.source_id)
+SELECT bs.name, bs.last_downloaded, d.domain_name, d.observed_via, db.date_added
+FROM BlocklistSource AS bs
+JOIN DomainBlocklist AS db ON db.source_id = bs.source_id
+JOIN Domain AS d           ON d.domain_id = db.domain_id
+WHERE bs.name = 'StevenBlack Unified Hosts'
+  AND d.domain_name IN (SELECT domain_name FROM BlocklistStaging)
+ORDER BY d.domain_name
++---------------------------+---------------------+--------------------------+--------------+------------+
+| name                      | last_downloaded     | domain_name              | observed_via | date_added |
++---------------------------+---------------------+--------------------------+--------------+------------+
+| StevenBlack Unified Hosts | 2026-12-08 21:44:06 | analytics.tiktok.com     | NULL         | 2026-12-08 |
+| StevenBlack Unified Hosts | 2026-12-08 21:44:06 | bat.bing.com             | SNI          | 2026-12-08 |
+| StevenBlack Unified Hosts | 2026-12-08 21:44:06 | static.ads-twitter.com   | NULL         | 2026-12-08 |
+| StevenBlack Unified Hosts | 2026-12-08 21:44:06 | www.google-analytics.com | SNI          | 2026-12-07 |
++---------------------------+---------------------+--------------------------+--------------+------------+
+DROP TEMPORARY TABLE BlocklistStaging
+SET @sid = 3, @wno = 6
+DROP TEMPORARY TABLE IF EXISTS NewTrackerAlert
+CREATE TEMPORARY TABLE NewTrackerAlert AS
+SELECT (SELECT COALESCE(MAX(alert_id), 0) FROM Alert)
+         + ROW_NUMBER() OVER (ORDER BY t.record_id)        AS alert_id,
+       t.domain_id,
+       CASE WHEN (SELECT COUNT(*) FROM DomainBlocklist AS db
+                  WHERE db.domain_id = t.domain_id) > 1
+            THEN 'high' ELSE 'medium' END                   AS severity,
+       CONCAT(a.process_name, ' sent data to blocklisted ', d.domain_name)
+                                                            AS description,
+       w.end_time                                           AS raised_at
+FROM TrafficRecord AS t
+JOIN AnalysisWindow AS w ON w.session_id = t.session_id AND w.window_no = t.window_no
+JOIN Application AS a    ON a.app_id = t.app_id
+JOIN Domain AS d         ON d.domain_id = t.domain_id
+WHERE t.session_id = @sid
+  AND t.window_no  = @wno
+  AND EXISTS (SELECT 1 FROM DomainBlocklist AS db WHERE db.domain_id = t.domain_id)
+  AND NOT EXISTS (SELECT 1
+                  FROM Alert AS al
+                  JOIN TrackerAlert AS ta ON ta.alert_id = al.alert_id
+                  WHERE al.session_id = t.session_id
+                    AND al.window_no  = t.window_no
+                    AND ta.domain_id  = t.domain_id)
+INSERT INTO Alert (alert_id, session_id, window_no, alert_type, severity, description, raised_at)
+SELECT alert_id, @sid, @wno, 'TRACKER', severity, description, raised_at
+FROM NewTrackerAlert
+INSERT INTO TrackerAlert (alert_id, domain_id)
+SELECT alert_id, domain_id
+FROM NewTrackerAlert
+DROP TEMPORARY TABLE NewTrackerAlert
+SELECT al.alert_id, al.severity, al.description, d.domain_name, al.raised_at
+FROM Alert AS al
+JOIN TrackerAlert AS ta ON ta.alert_id = al.alert_id
+JOIN Domain AS d        ON d.domain_id = ta.domain_id
+WHERE al.session_id = @sid AND al.window_no = @wno
+ORDER BY al.alert_id
++----------+----------+-----------------------------------------------+--------------+---------------------+
+| alert_id | severity | description                                   | domain_name  | raised_at           |
++----------+----------+-----------------------------------------------+--------------+---------------------+
+|       11 | high     | firefox sent data to blocklisted ib.adnxs.com | ib.adnxs.com | 2026-12-07 19:06:00 |
+|       12 | high     | firefox sent data to blocklisted bat.bing.com | bat.bing.com | 2026-12-07 19:06:00 |
+|       13 | medium   | discord sent data to blocklisted sentry.io    | sentry.io    | 2026-12-07 19:06:00 |
++----------+----------+-----------------------------------------------+--------------+---------------------+
+SET @cutoff = '2026-12-01 00:00:00'
+START TRANSACTION
+SELECT 'before' AS stage,
+       (SELECT COUNT(*) FROM CaptureSession) AS sessions,
+       (SELECT COUNT(*) FROM AnalysisWindow) AS windows,
+       (SELECT COUNT(*) FROM TrafficRecord)  AS traffic_records,
+       (SELECT COUNT(*) FROM Alert)          AS alerts,
+       (SELECT COUNT(*) FROM TrackerAlert)   AS tracker_alerts,
+       (SELECT COUNT(*) FROM Application)    AS applications,
+       (SELECT COUNT(*) FROM Domain)         AS domains,
+       (SELECT COUNT(*) FROM RemoteServer)   AS servers
++--------+----------+---------+-----------------+--------+----------------+--------------+---------+---------+
+| stage  | sessions | windows | traffic_records | alerts | tracker_alerts | applications | domains | servers |
++--------+----------+---------+-----------------+--------+----------------+--------------+---------+---------+
+| before |        4 |      12 |              89 |     13 |              9 |           10 |      26 |      56 |
++--------+----------+---------+-----------------+--------+----------------+--------------+---------+---------+
+DELETE FROM CaptureSession
+WHERE start_time < @cutoff
+SELECT 'after' AS stage,
+       (SELECT COUNT(*) FROM CaptureSession) AS sessions,
+       (SELECT COUNT(*) FROM AnalysisWindow) AS windows,
+       (SELECT COUNT(*) FROM TrafficRecord)  AS traffic_records,
+       (SELECT COUNT(*) FROM Alert)          AS alerts,
+       (SELECT COUNT(*) FROM TrackerAlert)   AS tracker_alerts,
+       (SELECT COUNT(*) FROM Application)    AS applications,
+       (SELECT COUNT(*) FROM Domain)         AS domains,
+       (SELECT COUNT(*) FROM RemoteServer)   AS servers
++-------+----------+---------+-----------------+--------+----------------+--------------+---------+---------+
+| stage | sessions | windows | traffic_records | alerts | tracker_alerts | applications | domains | servers |
++-------+----------+---------+-----------------+--------+----------------+--------------+---------+---------+
+| after |        3 |      10 |              86 |     12 |              8 |           10 |      26 |      56 |
++-------+----------+---------+-----------------+--------+----------------+--------------+---------+---------+
+ROLLBACK
